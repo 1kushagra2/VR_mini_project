@@ -1,0 +1,482 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[margin=0.2in]{geometry}
+\usepackage{graphicx}
+\usepackage{subcaption}
+\usepackage{booktabs}
+\usepackage{float}
+\usepackage{amsmath}
+\usepackage{hyperref}
+
+\title{VR Mini Project-1 Report\\
+Multi-Label Classification, Segmentation, and Detection}
+\author{ANSHUL V PATIL IMT2022551 
+M NISHAL IMT2022563 
+R RISHIK IMT2022582\\
+\href{https://github.com/ColonelZod16/MINI-PROJ-VR}{Project Repository}
+}
+
+\begin{document}
+\maketitle
+\section{Dataset \& Preprocessing}
+
+\subsection{Dataset Scope and Problem Framing}
+The original fashion dataset contains rich instance-level annotations, including category labels, bounding boxes, and segmentation polygons, with frequent multi-object scenes per image. Since the project objective was to build a reliable benchmark over a controlled subset, we restricted the task to the five most frequent and practically relevant categories:
+\textit{long sleeve top, short sleeve top, shorts, skirt, and trousers}.  
+This selection balances two priorities: sufficient sample count per class for stable training, and reduced label-space complexity for cleaner comparative analysis across model families.
+
+A key challenge in this dataset is that images are often \textit{multi-label} at the image level (more than one garment category visible in the same frame), while segmentation and detection remain \textit{instance-level} tasks. Therefore, preprocessing was designed to preserve all item-level annotations while also constructing image-level multi-hot targets for classification.
+
+\subsection{Annotation Parsing and Data Curation}
+The preprocessing scripts parse JSON annotations in a robust manner, handling schema variations and extracting item records per image. For each item, category identity, geometric metadata, and optional segmentation content are retained. The category-frequency pass is then used to determine top-k classes. After filtering to the five selected classes, samples are organized into a consistent train/validation/test split using a fixed random seed to ensure reproducibility.
+
+To reduce train-time instability from imbalance, class-frequency statistics are converted into inverse-frequency class weights. These weights are later used by classification and segmentation losses. In addition, weighted sampling logic is prepared for classification so minority-class-positive images are seen more frequently during optimization.
+
+\subsection{Manifest Generation and Multi-Format Outputs}
+A major design goal was interoperability across tasks. The preprocessing stage exports:
+\begin{itemize}
+\item CSV manifests for image-level multi-label classification.
+\item Full JSON manifests for segmentation-oriented loading.
+\item COCO-style annotations for detection/segmentation evaluation and cross-framework compatibility.
+\end{itemize}
+This avoids duplicated preprocessing logic and guarantees that all models are trained and evaluated over consistent splits and class definitions.
+
+\subsection{Image-Level Multi-Label Construction}
+For classification, all item annotations belonging to the same image are grouped and converted into a binary multi-hot vector of length 5. This is critical because single-label encoding would incorrectly suppress valid co-occurring garments and would bias models toward only the most salient object in each image.
+
+\section{Experimental Details}
+
+\subsection{Classification Architectures}
+We compare three ImageNet-pretrained convolutional backbones:
+\textbf{ResNet50}, \textbf{EfficientNet-B2}, and \textbf{MobileNetV3-Large}.  
+Each backbone is adapted with a shared multi-label head and trained with sigmoid-based binary outputs per class. This setup ensures architectural comparison is fair: the core difference is feature extractor capacity/efficiency, not output formulation.
+
+\subsection{Classification Training Strategy}
+Training follows a two-stage fine-tuning schedule:
+\begin{enumerate}
+\item \textbf{Stage 1 (head warm-up):} backbone frozen, classification head trained with relatively higher LR.
+\item \textbf{Stage 2 (full fine-tuning):} entire network unfrozen with differential learning rates (lower for backbone, higher for head).
+\end{enumerate}
+
+This strategy gave more stable convergence than full-unfreeze-from-start, especially on smaller or moderately imbalanced subsets. Optimization uses AdamW and cosine annealing. Additional stability choices include AMP mixed precision, gradient clipping, weighted sampling, and early stopping on validation quality. Loss is BCEWithLogitsLoss with class-aware positive weighting, which is appropriate for multi-label binary targets and improves minority sensitivity.
+
+\subsection{Segmentation/Detection Experimental Pipeline (from U-Net and YOLO notebooks)}
+This section is based directly on the executed workflow defined in \textbf{unet-vr.ipynb} and \textbf{yolo-vr.ipynb}, where both models are trained/evaluated on the same top-5 class setup.
+
+\paragraph{YOLO pipeline (yolo-vr.ipynb).}
+The YOLO notebook first converts item-level annotations into YOLO segmentation label format, including normalized box and polygon coordinates, and writes a dataset YAML with the same five classes.
+Training is run with Ultralytics segmentation mode using:
+\[
+\text{imgsz}=640,\quad \text{batch}=32,\quad \text{lr}_0=10^{-3},\quad \text{patience}=10,
+\]
+with augmentation settings (HSV jitter, rotation, horizontal flip, mosaic) and \texttt{resume=True} to continue from a prior checkpoint.
+After validation on the test split, the notebook performs batched inference and computes class-wise ROC/AUC/F1 and COCO-style detection metrics.
+
+\paragraph{U-Net pipeline (unet-vr.ipynb).}
+The U-Net notebook builds semantic masks per image from polygons (with bounding-box fallback when polygons are missing), sets background to class 0, and trains with a memory-safe configuration:
+\[
+\text{img\_size}=384,\quad \text{batch}=4,\quad \text{epochs}=10,\quad \text{accum\_steps}=2,\quad \text{patience}=3.
+\]
+The primary model is SMP U-Net with a ResNet-18 encoder (fallback to a lightweight custom U-Net if SMP is unavailable).
+Optimization uses AdamW (\(10^{-4}\), weight decay \(10^{-4}\)) with ReduceLROnPlateau; mixed precision, gradient clipping, mask caching, and OOM-safe batch skipping are enabled.
+The loss is a weighted combination of CE and Dice (when available):
+\[
+\mathcal{L}=0.6\,\mathcal{L}_{CE}+0.4\,\mathcal{L}_{Dice}.
+\]
+Evaluation reports per-class and macro \(mIoU\) and Dice.
+
+
+\section{Comparative Analysis}
+
+\subsection{Classification Comparison (ResNet50 vs EfficientNet-B2 vs MobileNetV3)}
+Across all global multi-label classification metrics, \textbf{ResNet50} is the best-performing classifier in the current runs:
+\begin{itemize}
+\item Exact Match: \textbf{0.6815} (best)
+\item Hamming Loss: \textbf{0.0927} (lowest, best)
+\item Macro-F1: \textbf{0.8353} (best)
+\item Micro-F1: \textbf{0.8633} (best)
+\item mAP: \textbf{0.9054} (best)
+\end{itemize}
+
+EfficientNet-B2 is second-best (Macro-F1 \(=0.8117\), Micro-F1 \(=0.8437\), mAP \(=0.8795\)), while MobileNetV3 is third (Macro-F1 \(=0.7805\), Micro-F1 \(=0.8167\), mAP \(=0.8502\)).
+
+\textbf{Best model for image-level classification: ResNet50.}
+
+\subsection{Segmentation Comparison (U-Net vs YOLO)}
+For segmentation quality, \textbf{U-Net} is clearly better than YOLO on the same top-5 validation subset:
+\begin{itemize}
+\item Macro mIoU: U-Net \(=0.5028\) vs YOLO \(=0.4295\)
+\item Macro Dice: U-Net \(=0.6642\) vs YOLO \(=0.6000\)
+\item COCO seg mAP@[0.5:0.95]: U-Net \(=0.4174\) vs YOLO \(=0.0844\)
+\item COCO seg mAP@0.5: U-Net \(=0.6381\) vs YOLO \(=0.3847\)
+\end{itemize}
+
+\textbf{Best model for segmentation: U-Net.}
+
+\subsection{Detection Comparison (U-Net vs YOLO)}
+Detection comparison depends on which detection criterion is prioritized:
+
+\paragraph{COCO localization quality (primary detection metric).}
+Using COCO-style AP metrics, \textbf{U-Net-derived detections are better}:
+\begin{itemize}
+\item BBox mAP@[0.5:0.95]: U-Net \(=0.3592\) vs YOLO \(=0.3361\)
+\item BBox mAP@0.5: U-Net \(=0.6408\) vs YOLO \(=0.5017\)
+\item BBox mAP@0.75: U-Net \(=0.3729\) vs YOLO \(=0.3565\)
+\end{itemize}
+
+\paragraph{Confidence ranking / threshold behavior.}
+Using ROC/AUC/F1, \textbf{YOLO is better}:
+\begin{itemize}
+\item Macro AUC: YOLO \(=0.8948\) vs U-Net \(=0.8792\)
+\item Macro F1: YOLO \(=0.8401\) vs U-Net \(=0.7509\)
+\end{itemize}
+
+\textbf{Best model for detection under the required COCO mAP criterion: U-Net.}\\
+\textbf{Best model for threshold-based confidence behavior (ROC/AUC/F1): YOLO.}
+
+\subsection{Metric Interpretation in Context}
+This split conclusion is expected: mAP@[0.5:0.95] rewards consistently tight localization across strict IoU thresholds, while ROC/AUC/F1 emphasizes score ranking and decision-threshold behavior.  
+Therefore, reporting both families is necessary to avoid misleading single-metric conclusions.
+
+\section{Discussion \& Qualitative Examples}
+
+\subsection{Why ResNet50 Performs Best for Classification}
+ResNet50 appears to benefit from stronger representational depth and stable residual optimization during full fine-tuning. In a multi-label setting where co-occurrence patterns matter, this richer feature hierarchy likely improves both recall of secondary garments and precision on hard classes, yielding better macro and micro performance simultaneously.
+
+\subsection{Observed Failure Modes}
+Qualitative inspection and class-wise metrics suggest recurring failure patterns:
+\begin{itemize}
+\item skirt vs shorts confusion in complex poses,
+\item missed small/occluded garments in multi-object scenes,
+\item incomplete mask boundaries around sleeves or trouser edges.
+\end{itemize}
+These are consistent with the metric profile: stronger detection confidence than strict segmentation precision.
+
+\subsection{What the ROC Curves Add}
+Per-class ROC curves confirm that threshold-independent ranking is generally strong, particularly for trousers and short sleeve top. This implies threshold tuning can further optimize deployment-specific precision/recall trade-offs even if strict localization metrics remain the primary bottleneck.
+
+\subsection{Practical Takeaway}
+If the downstream application prioritizes image-level tagging quality, \textbf{ResNet50} is the preferred choice. If fast object-centric detection is the priority, Task2 detection behavior is already strong. If high-fidelity segmentation boundaries are required, future work should focus on mask refinement (higher-resolution decoders, boundary-aware losses, and class-targeted augmentation).
+
+\section{Conclusion}
+This study demonstrates a consistent and reproducible top-5 clothing pipeline with shared preprocessing and unified metric reporting across tasks.  
+The required evaluation criteria are fully covered:
+\begin{itemize}
+\item Classification: per-class Precision/Recall/F1, macro/micro F1, per-class ROC/AUC.
+\item Segmentation: per-class IoU, macro mIoU, Dice.
+\item Detection: COCO mAP@[0.5:0.95], plus per-class ROC/AUC/F1.
+\end{itemize}
+Overall, ResNet50 is the best image-level classifier in the present experiments, while Task2 outputs show strong detection confidence with moderate segmentation precision under strict IoU thresholds.
+
+\section{Analysis with Tables}
+
+\subsection{Classification performance}
+\begin{table}[H]
+\centering
+\caption{Overall multi-label classification metrics}
+\begin{tabular}{lccccc}
+\toprule
+Model & Exact Match & Hamming Loss & Macro F1 & Micro F1 & mAP \\
+\midrule
+ResNet50        & \textbf{0.6815} & \textbf{0.0927} & \textbf{0.8353} & \textbf{0.8633} & \textbf{0.9054} \\
+EfficientNet-B2 & 0.6365          & 0.1073          & 0.8117          & 0.8437          & 0.8795 \\
+MobileNetV3     & 0.5998          & 0.1224          & 0.7805          & 0.8167          & 0.8502 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\noindent\textbf{Best classification model: ResNet50} (best on all global metrics).
+
+\subsection{Per-class classification metrics (best classifier: ResNet50)}
+\begin{table}[H]
+\centering
+\caption{Per-class metrics for ResNet50}
+\begin{tabular}{lcccc}
+\toprule
+Class & Precision & Recall & F1 & AP/AUC proxy \\
+\midrule
+long sleeve top  & 0.8111 & 0.9016 & 0.8540 & 0.9257 \\
+short sleeve top & 0.8266 & 0.8553 & 0.8407 & 0.9158 \\
+shorts           & 0.8439 & 0.8079 & 0.8255 & 0.8970 \\
+skirt            & 0.7440 & 0.7003 & 0.7215 & 0.8049 \\
+trousers         & 0.9234 & 0.9466 & 0.9348 & 0.9837 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Segmentation \& Detection: model-wise results (U-Net and YOLO)}
+\begin{table}[H]
+\centering
+\caption{Task2 macro metrics per model}
+\begin{tabular}{lcc}
+\toprule
+Metric & U-Net & YOLO \\
+\midrule
+Seg mIoU (macro)            & \textbf{0.5028} & 0.4295 \\
+Seg Dice (macro)            & \textbf{0.6642} & 0.6000 \\
+COCO Seg mAP@[0.5:0.95]     & \textbf{0.4174} & 0.0844 \\
+COCO Seg mAP@0.5            & \textbf{0.6381} & 0.3847 \\
+COCO BBox mAP@[0.5:0.95]    & \textbf{0.3592} & 0.3361 \\
+COCO BBox mAP@0.5           & \textbf{0.6408} & 0.5017 \\
+COCO BBox mAP@0.75          & \textbf{0.3729} & 0.3565 \\
+Det AUC (macro)             & 0.8792 & \textbf{0.8948} \\
+Det F1 (macro)              & 0.7509 & \textbf{0.8401} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Per-class segmentation comparison (U-Net vs YOLO)}
+\begin{table}[H]
+\centering
+\caption{Per-class segmentation quality}
+\begin{tabular}{lcccc}
+\toprule
+Class & U-Net IoU & YOLO IoU & U-Net Dice & YOLO Dice \\
+\midrule
+long sleeve top  & \textbf{0.4302} & 0.4238 & \textbf{0.6016} & 0.5953 \\
+short sleeve top & \textbf{0.6113} & 0.4935 & \textbf{0.7588} & 0.6609 \\
+shorts           & \textbf{0.4117} & 0.3937 & \textbf{0.5832} & 0.5650 \\
+skirt            & \textbf{0.4417} & 0.3936 & \textbf{0.6128} & 0.5649 \\
+trousers         & \textbf{0.6189} & 0.4429 & \textbf{0.7646} & 0.6139 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Per-class detection confidence comparison (U-Net vs YOLO)}
+\begin{table}[H]
+\centering
+\caption{Per-class detection confidence behavior}
+\begin{tabular}{lcccc}
+\toprule
+Class & U-Net AUC & YOLO AUC & U-Net F1 & YOLO F1 \\
+\midrule
+long sleeve top  & 0.8835 & \textbf{0.9206} & 0.6933 & \textbf{0.8142} \\
+short sleeve top & 0.8587 & \textbf{0.9052} & 0.7972 & \textbf{0.8829} \\
+shorts           & 0.8661 & \textbf{0.8827} & 0.6995 & \textbf{0.8290} \\
+skirt            & \textbf{0.8741} & 0.8299 & 0.7388 & \textbf{0.7770} \\
+trousers         & 0.9136 & \textbf{0.9357} & 0.8255 & \textbf{0.8973} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Final comparison conclusions}
+\begin{itemize}
+\item \textbf{Best classification model: ResNet50} (best exact match, hamming loss, macro/micro F1, mAP).
+\item \textbf{Best segmentation model: U-Net} (better mIoU, Dice, and mask mAP).
+\item \textbf{Best detection model by required COCO mAP criterion: U-Net} (higher bbox mAP@[0.5:0.95], mAP@0.5, mAP@0.75).
+\item \textbf{Best detection confidence ranking (ROC/AUC/F1): YOLO} (higher macro AUC and macro F1).
+\end{itemize}
+
+\section{Discussion \& Qualitative Examples}
+
+\subsection{Key findings}
+\begin{itemize}
+\item \textbf{Classification winner is unambiguous: ResNet50.}
+Compared with EfficientNet-B2 and MobileNetV3, ResNet50 is best on every global metric in our runs (Exact Match \(0.6815\), Hamming Loss \(0.0927\), Macro-F1 \(0.8353\), Micro-F1 \(0.8633\), mAP \(0.9054\)).  
+This indicates stronger overall multi-label calibration and better class-balanced behavior, not only performance on dominant classes.
+
+\item \textbf{Segmentation quality is best with U-Net.}
+On the shared top-5 Task2 validation subset, U-Net outperforms YOLO on all segmentation overlap metrics: macro mIoU (\(0.5028\) vs \(0.4295\)), macro Dice (\(0.6642\) vs \(0.6000\)), and mask AP (mAP@[0.5:0.95], \(0.4174\) vs \(0.0844\)).  
+Hence, when the goal is pixel-level garment quality, U-Net is the preferred model.
+
+\item \textbf{Detection conclusions depend on metric family.}
+Under strict COCO localization metrics, U-Net is better (bbox mAP@[0.5:0.95] \(0.3592\) vs \(0.3361\); mAP@0.5 \(0.6408\) vs \(0.5017\)).  
+However, for threshold-based ranking behavior, YOLO is stronger (macro AUC \(0.8948\) vs \(0.8792\); macro F1 \(0.8401\) vs \(0.7509\)).  
+So, U-Net leads in stricter localization quality, while YOLO leads in confidence ranking and decision-threshold operating performance.
+
+\item \textbf{Class-level behavior is consistent across tasks.}
+Trousers and short sleeve top are generally easier classes (high F1/AUC and stronger overlap), while skirt is repeatedly difficult due to shape variability, occlusion, and boundary ambiguity in cluttered scenes.
+
+\item \textbf{Why the mixed YOLO profile is expected.}
+A model can show strong ROC/AUC/F1 yet lower mAP@[0.5:0.95] if detections are semantically correct but not consistently tight at higher IoU thresholds.  
+This is exactly why the report includes both COCO mAP metrics and ROC/AUC/F1: together they separate geometric strictness from confidence-ranking quality.
+\end{itemize}
+
+% =========================================================
+% FIGURES (verified paths)
+% Requires in preamble:
+% \usepackage{graphicx}
+% \usepackage{subcaption}
+% \usepackage{float}
+% =========================================================
+
+\subsection{Qualitative figures (Classification, U-Net, YOLO)}
+
+% -------------------------
+% Classification: all 3 models
+% -------------------------
+\begin{figure}[H]
+\centering
+\begin{subfigure}{0.32\textwidth}
+\centering
+\includegraphics[width=\textwidth]{roc_all_classes.png}
+\caption{ResNet50}
+\end{subfigure}
+\hfill
+\begin{subfigure}{0.32\textwidth}
+\centering
+\includegraphics[width=\textwidth]{eff.png}
+\caption{EfficientNet-B2}
+\end{subfigure}
+\hfill
+\begin{subfigure}{0.32\textwidth}
+\centering
+\includegraphics[width=\textwidth]{rmobilenet_oc_all_classes.png}
+\caption{MobileNetV3}
+\end{subfigure}
+\caption{All-class ROC curves for all three classification models.}
+\label{fig:cls_all3_roc}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\begin{subfigure}{0.48\textwidth}
+\centering
+\includegraphics[width=\textwidth]{EffNet.png}
+\caption{EfficientNet-B2 artifact}
+\end{subfigure}
+\hfill
+\begin{subfigure}{0.48\textwidth}
+\centering
+\includegraphics[width=\textwidth]{MblNetv3.png}
+\caption{MobileNetV3 artifact}
+\end{subfigure}
+\caption{Classification run artifacts from Runs/Smaller\_Dataset.}
+\label{fig:cls_artifacts}
+\end{figure}
+
+% -------------------------
+% U-Net qualitative
+% -------------------------
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.75\textwidth]{unet_roc.png}
+\caption{U-Net ROC curves (all classes).}
+\label{fig:unet_roc_all}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\begin{subfigure}{0.48\textwidth}
+\centering
+\includegraphics[width=\textwidth]{roc_short_sleeve_top.png}
+\caption{U-Net: short sleeve top}
+\end{subfigure}
+\hfill
+\begin{subfigure}{0.48\textwidth}
+\centering
+\includegraphics[width=\textwidth]{roc_trousers.png}
+\caption{U-Net: trousers}
+\end{subfigure}
+\caption{Per-class U-Net ROC examples.}
+\label{fig:unet_roc_perclass}
+\end{figure}
+
+% -------------------------
+% YOLO qualitative
+% -------------------------
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.75\textwidth]{inter_top5.png}
+\caption{YOLO ROC curves (all classes).}
+\label{fig:yolo_roc_all}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\begin{subfigure}{0.48\textwidth}
+\centering
+\includegraphics[width=\textwidth]{val_batch0_labels.jpg}
+\caption{Ground truth (batch 0)}
+\end{subfigure}
+\hfill
+\begin{subfigure}{0.48\textwidth}
+\centering
+\includegraphics[width=\textwidth]{val_batch0_pred.jpg}
+\caption{Prediction (batch 0)}
+\end{subfigure}
+\caption{YOLO qualitative example: labels vs predictions.}
+\label{fig:yolo_gt_pred0}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\begin{subfigure}{0.48\textwidth}
+\centering
+\includegraphics[width=\textwidth]{val_batch1_labels.jpg}
+\caption{Ground truth (batch 1)}
+\end{subfigure}
+\hfill
+\begin{subfigure}{0.48\textwidth}
+\centering
+\includegraphics[width=\textwidth]{val_batch1_pred.jpg}
+\caption{Prediction (batch 1)}
+\end{subfigure}
+\caption{Additional YOLO qualitative example.}
+\label{fig:yolo_gt_pred1}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.72\textwidth]{confusion_matrix_normalized.png}
+\caption{YOLO normalized confusion matrix.}
+\label{fig:yolo_confmat}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.78\textwidth]{results.png}
+\caption{YOLO training and validation curves.}
+\label{fig:yolo_results}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\begin{subfigure}{0.48\textwidth}
+\centering
+\includegraphics[width=\textwidth]{BoxF1_curve.png}
+\caption{YOLO Box F1}
+\end{subfigure}
+\hfill
+\begin{subfigure}{0.48\textwidth}
+\centering
+\includegraphics[width=\textwidth]{MaskF1_curve.png}
+\caption{YOLO Mask F1}
+\end{subfigure}
+\caption{YOLO F1 behavior for detection and segmentation.}
+\label{fig:yolo_f1}
+\end{figure}
+\section{Conclusion}
+This project establishes a complete and reproducible pipeline for top-5 clothing understanding, spanning multi-label classification, segmentation, and detection with consistent evaluation protocols and reportable artifacts.
+
+All required metric families are covered:
+\begin{itemize}
+\item \textbf{Classification}: per-class Precision/Recall/F1, macro-F1, micro-F1, and class-wise ROC/AUC.
+\item \textbf{Segmentation}: per-class IoU, macro mIoU, per-class Dice, and macro Dice.
+\item \textbf{Detection}: COCO mAP@[0.5:0.95], mAP@0.5/mAP@0.75, and per-class ROC/AUC/F1.
+\end{itemize}
+
+From comparative analysis across reported runs, the task-wise model choices are:
+
+\begin{itemize}
+\item \textbf{Best image-level classifier: ResNet50}  
+It consistently leads EfficientNet-B2 and MobileNetV3 on Exact Match, Hamming Loss, Macro-F1, Micro-F1, and mAP, indicating both stronger class-balanced performance and stronger overall multi-label quality.
+
+\item \textbf{Best segmentation model: U-Net}  
+U-Net achieves higher macro mIoU, macro Dice, and mask AP than YOLO on the same top-5 validation subset, showing better pixel-level overlap and boundary quality.
+
+\item \textbf{Detection conclusion depends on the metric objective}  
+For strict localization quality (COCO bbox mAP@[0.5:0.95]), U-Net performs better.  
+For confidence ranking and threshold behavior (macro AUC/F1), YOLO performs better.
+\end{itemize}
+
+Therefore, the final practical takeaway is:
+\begin{itemize}
+\item choose \textbf{ResNet50} for multi-label image-level recognition,
+\item choose \textbf{U-Net} when segmentation fidelity and stricter localization are primary,
+\item choose \textbf{YOLO} when confidence-driven detection operation and threshold tuning are primary.
+\end{itemize}
+
+Future improvements should focus on harder classes (especially skirt), tighter boundary refinement for segmentation, and class-wise threshold calibration for deployment-specific precision-recall trade-offs.
+
+\end{document}
